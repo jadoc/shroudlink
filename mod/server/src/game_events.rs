@@ -147,6 +147,7 @@ unsafe fn append_raised(array: *const u8, count: usize) {
 unsafe extern "system" fn dispatch_hook(scheduler: *mut u8) {
     // always read: logins feed the player list
     {
+        let _scope_guard = crate::world_ctx::scope();
         let offset = *COUNT_OFFSET.get().unwrap();
         let count = *(scheduler.add(offset) as *const usize);
         let array = *(scheduler.add(offset - 8) as *const *const u8);

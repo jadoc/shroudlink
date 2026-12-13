@@ -70,6 +70,7 @@ pub(crate) fn wants_game_event(hash: u32) -> bool {
 
 /// Hands this frame's subscribed game events to the mods that want them.
 pub(crate) fn game_events(events: &[(u32, &[u8])]) {
+    let _scope_guard = crate::world_ctx::scope();
     with_mods(|mods| {
         for m in mods.iter_mut() {
             let wanted = m.game_events();
@@ -94,6 +95,7 @@ pub(crate) fn tick(host: &mut Host) {
 }
 
 pub(crate) fn tick_now(host: &mut Host) {
+    let _scope_guard = crate::world_ctx::scope();
     send_layouts(host);
     with_mods(|mods| mods.iter_mut().for_each(|m| m.on_tick(host)));
 }
@@ -174,6 +176,7 @@ fn player_name(message: &Value) -> Option<String> {
 
 /// Swaps in a new build of a mod (hot reload) and welcomes the connected clients again.
 pub(crate) fn replace(host: &mut Host, mut m: Box<dyn ServerMod>) {
+    let _scope_guard = crate::world_ctx::scope();
     let clients = host.clients();
     // the new build has not seen the server's layouts yet
     LAYOUTS.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().for_each(|(_, l)| l.sent = None);
@@ -202,11 +205,13 @@ pub(crate) fn take_queued() -> Vec<(ClientId, Value)> {
 
 /// Every mod's slots to keep in an inventory event.
 pub(crate) fn keep(game: *mut c_void, event: &InventoryEvent) -> Vec<u64> {
+    let _scope_guard = crate::world_ctx::scope();
     with_mods(|mods| mods.iter_mut().flat_map(|m| m.keep(game, event)).collect())
 }
 
 /// Lets every mod move stacks; returns the items moved in total.
 pub(crate) fn transfer(game: *mut c_void, event: &InventoryEvent) -> u32 {
+    let _scope_guard = crate::world_ctx::scope();
     with_mods(|mods| mods.iter_mut().map(|m| m.on_transfer(game, event)).sum())
 }
 
@@ -241,6 +246,7 @@ fn tell_player(host: &mut Host, client: ClientId, text: &str) {
 }
 
 pub(crate) fn join(host: &mut Host, client: ClientId) {
+    let _scope_guard = crate::world_ctx::scope();
     // a new or reloaded addon knows no layout until its chest screen draws one
     LAYOUTS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(c, _)| *c != client);
     // the welcome is answered with a hello again
@@ -255,12 +261,14 @@ pub(crate) fn join(host: &mut Host, client: ClientId) {
 }
 
 pub(crate) fn leave(host: &mut Host, client: ClientId) {
+    let _scope_guard = crate::world_ctx::scope();
     crate::world::forget_client(client.0);
     LAYOUTS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(c, _)| *c != client);
     with_mods(|mods| mods.iter_mut().for_each(|m| m.on_leave(host, client)));
 }
 
 pub(crate) fn message(host: &mut Host, client: ClientId, message: &Value) {
+    let _scope_guard = crate::world_ctx::scope();
     if crate::game_events::probing() {
         log!("probe: message {}", message.to_string().chars().take(160).collect::<String>());
     }

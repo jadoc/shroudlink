@@ -3,9 +3,11 @@
 //! from world-level storages. Without players, the game builds one only once:
 //! `FUN_14019c480`, a world system that runs after the world has loaded, fills its context
 //! with `FUN_14003aba0` (init) + `FUN_1401b2bf0(ctx, descriptor)` (build). We copy that
-//! descriptor; [`with`] builds a fresh context from it whenever the core needs one.
+//! descriptor; [`with`] builds a context from it and reuses it within an active [`scope`].
 //! Must be used on the game thread (hooks of game systems, the network update).
 
+use std::cell::RefCell;
+use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -36,7 +38,7 @@ unsafe impl Sync for Hooks {}
 
 static HOOKS: OnceLock<Hooks> = OnceLock::new();
 static IN_BOOT: AtomicBool = AtomicBool::new(false);
-static DESCRIPTOR_COPY: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+static DESCRIPTOR_COPY: OnceLock<[u8; DESCRIPTOR]> = OnceLock::new();
 /// Called once on the game thread when the world has loaded and contexts can be built.
 static ON_READY: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
 
@@ -62,14 +64,14 @@ pub fn on_ready(f: fn()) {
 }
 
 pub fn ready() -> bool {
-    DESCRIPTOR_COPY.lock().unwrap().is_some()
+    DESCRIPTOR_COPY.get().is_some()
 }
 
 unsafe extern "system" fn build_hook(ctx: *mut u8, descriptor: *const u8) {
     if IN_BOOT.load(Ordering::Relaxed) {
-        let mut copy = DESCRIPTOR_COPY.lock().unwrap();
-        if copy.is_none() {
-            let mut bytes = std::slice::from_raw_parts(descriptor, DESCRIPTOR).to_vec();
+        DESCRIPTOR_COPY.get_or_init(|| {
+            let mut bytes = [0u8; DESCRIPTOR];
+            std::ptr::copy_nonoverlapping(descriptor, bytes.as_mut_ptr(), DESCRIPTOR);
             // The first field points at a small object on the world system's stack (the
             // world view: a pointer into itself, a count, then heap pointers), valid only
             // while that system runs. Keep a heap copy with its self-references moved along.
@@ -84,8 +86,8 @@ unsafe extern "system" fn build_hook(ctx: *mut u8, descriptor: *const u8) {
                 }
             }
             bytes[8..16].copy_from_slice(&copy_base.to_le_bytes());
-            *copy = Some(bytes);
-        }
+            bytes
+        });
     }
     HOOKS.get().unwrap().build.call(ctx, descriptor)
 }
@@ -105,15 +107,271 @@ unsafe extern "system" fn boot_hook(system: *mut u8) {
     }
 }
 
-/// Builds a game context and runs `f` with it; None before the world has loaded.
+struct CtxSlot {
+    /// Lazily heap-allocated 16-byte-aligned buffer reused across calls on this thread.
+    memory: Option<Box<[u128]>>,
+    depth: u32,
+    built: bool,
+}
+
+impl CtxSlot {
+    const fn new() -> Self {
+        Self { memory: None, depth: 0, built: false }
+    }
+}
+
+thread_local! {
+    static CTX: RefCell<CtxSlot> = const { RefCell::new(CtxSlot::new()) };
+}
+
+/// Keeps a thread-local game context alive across calls in a synchronous frame or callback.
+/// Built lazily on the first [`with`] call and invalidated when the outermost guard drops.
+pub struct ScopeGuard {
+    _not_send: PhantomData<*mut ()>,
+}
+
+/// Opens a frame-local context scope on the current thread; nested scopes share one context
+/// until the outermost guard drops.
+#[must_use]
+pub fn scope() -> ScopeGuard {
+    CTX.with(|cell| {
+        cell.borrow_mut().depth += 1;
+    });
+    ScopeGuard { _not_send: PhantomData }
+}
+
+impl Drop for ScopeGuard {
+    fn drop(&mut self) {
+        CTX.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            slot.depth = slot.depth.saturating_sub(1);
+            if slot.depth == 0 {
+                slot.built = false;
+            }
+        });
+    }
+}
+
+/// Lazily allocates this thread's 32 KiB context buffer once and builds it if the active scope
+/// has not built one yet, returning the pointer after releasing the `RefCell` borrow.
+fn maybe_build(build: impl FnOnce(*mut u8)) -> *mut Ctx {
+    CTX.with(|cell| {
+        let slot = &mut *cell.borrow_mut();
+        let memory = slot.memory.get_or_insert_with(|| vec![0u128; CTX_BYTES / 16].into_boxed_slice());
+        let ptr = memory.as_mut_ptr() as *mut u8;
+        if !slot.built {
+            memory.fill(0);
+            build(ptr);
+            slot.built = true;
+        }
+        ptr as *mut Ctx
+    })
+}
+
+/// Runs `f` with a game context, or `None` before the world has loaded.
+///
+/// Reuses an existing context built in the current [`scope`], or builds a new context for
+/// the scope if none has been built yet. If called outside of a [`scope`], it always builds
+/// a new context. Contexts are always built in the same thread-local memory region.
 pub fn with<R>(f: impl FnOnce(*mut Ctx) -> R) -> Option<R> {
-    let descriptor = DESCRIPTOR_COPY.lock().unwrap().clone()?;
+    let descriptor = DESCRIPTOR_COPY.get()?;
     let hooks = HOOKS.get()?;
-    let mut memory = vec![0u128; CTX_BYTES / 16];
-    let ctx = memory.as_mut_ptr() as *mut u8;
-    unsafe {
+    let _guard = scope();
+    let ctx = maybe_build(|ctx| unsafe {
         (hooks.init)(ctx);
         hooks.build.call(ctx, descriptor.as_ptr());
+    });
+    // `maybe_build` drops the `RefCell` borrow before returning, so re-entrant `with` calls share `ctx`.
+    Some(f(ctx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn slot_state() -> (u32, bool, usize) {
+        CTX.with(|cell| {
+            let slot = cell.borrow();
+            let ptr = slot.memory.as_ref().map_or(0, |m| m.as_ptr() as usize);
+            (slot.depth, slot.built, ptr)
+        })
     }
-    Some(f(ctx as *mut Ctx))
+
+    fn with_test<R>(build: impl FnOnce(*mut u8), f: impl FnOnce(*mut Ctx) -> R) -> R {
+        let _guard = scope();
+        f(maybe_build(build))
+    }
+
+    #[test]
+    fn lazy_scope_does_not_build_without_with_call() {
+        assert_eq!(slot_state().0, 0);
+        assert!(!slot_state().1);
+        {
+            let _guard = scope();
+            assert_eq!(slot_state().0, 1);
+            assert!(!slot_state().1);
+        }
+        assert_eq!(slot_state().0, 0);
+        assert!(!slot_state().1);
+    }
+
+    #[test]
+    fn frame_reuse_builds_once_and_reuses_pointer() {
+        let _guard = scope();
+        let mut builds = 0usize;
+        let p1 = with_test(
+            |ptr| {
+                builds += 1;
+                unsafe { *ptr = 0xAA };
+            },
+            |ctx| ctx as usize,
+        );
+        let p2 = with_test(
+            |_| {
+                builds += 1;
+            },
+            |ctx| unsafe {
+                assert_eq!(*(ctx as *const u8), 0xAA);
+                ctx as usize
+            },
+        );
+        assert_eq!(builds, 1);
+        assert_eq!(p1, p2);
+    }
+
+    #[test]
+    fn cross_scope_reset_zeroes_and_rebuilds_in_same_buffer() {
+        let p1 = {
+            let _guard = scope();
+            with_test(
+                |ptr| unsafe { *ptr = 0x55 },
+                |ctx| {
+                    unsafe { *(ctx as *mut u8).add(64) = 0x99 };
+                    ctx as usize
+                },
+            )
+        };
+        assert_eq!(slot_state().0, 0);
+        assert!(!slot_state().1);
+
+        let _guard = scope();
+        let mut builds = 0usize;
+        let p2 = with_test(
+            |ptr| {
+                builds += 1;
+                unsafe {
+                    assert_eq!(*ptr, 0);
+                    assert_eq!(*ptr.add(64), 0);
+                    *ptr = 0x77;
+                }
+            },
+            |ctx| ctx as usize,
+        );
+        assert_eq!(builds, 1);
+        assert_eq!(p1, p2);
+    }
+
+    #[test]
+    fn nested_scope_and_reentrant_with_share_context() {
+        let outer = scope();
+        let builds = std::cell::Cell::new(0usize);
+        let (p_outer, p_inner) = with_test(
+            |ptr| {
+                builds.set(builds.get() + 1);
+                unsafe { *ptr = 0x11 };
+            },
+            |ctx_outer| {
+                let inner_guard = scope();
+                let p_in = with_test(
+                    |_| {
+                        builds.set(builds.get() + 1);
+                    },
+                    |ctx_inner| ctx_inner as usize,
+                );
+                assert_eq!(slot_state().0, 3);
+                assert!(slot_state().1);
+                drop(inner_guard);
+                assert_eq!(slot_state().0, 2);
+                assert!(slot_state().1);
+                (ctx_outer as usize, p_in)
+            },
+        );
+        assert_eq!(builds.get(), 1);
+        assert_eq!(p_outer, p_inner);
+        assert_eq!(slot_state().0, 1);
+        assert!(slot_state().1);
+        drop(outer);
+        assert_eq!(slot_state().0, 0);
+        assert!(!slot_state().1);
+    }
+
+    #[test]
+    fn panic_unwind_resets_scope_and_built_flag() {
+        let res = std::panic::catch_unwind(|| {
+            let _guard = scope();
+            with_test(|ptr| unsafe { *ptr = 0xAB }, |_| panic!("boom"));
+        });
+        assert!(res.is_err());
+        assert_eq!(slot_state().0, 0);
+        assert!(!slot_state().1);
+
+        let mut builds = 0usize;
+        with_test(
+            |ptr| {
+                builds += 1;
+                unsafe { assert_eq!(*ptr, 0) };
+            },
+            |_| {},
+        );
+        assert_eq!(builds, 1);
+        assert_eq!(slot_state().0, 0);
+        assert!(!slot_state().1);
+    }
+
+    #[test]
+    fn unscoped_calls_rebuild_every_time_using_same_buffer() {
+        let mut builds = 0usize;
+        let p1 = with_test(
+            |ptr| {
+                builds += 1;
+                unsafe { *ptr = 0x01 };
+            },
+            |ctx| {
+                unsafe { *(ctx as *mut u8).add(16) = 0xEE };
+                ctx as usize
+            },
+        );
+        let p2 = with_test(
+            |ptr| {
+                builds += 1;
+                unsafe {
+                    assert_eq!(*ptr, 0);
+                    assert_eq!(*ptr.add(16), 0);
+                }
+            },
+            |ctx| ctx as usize,
+        );
+        assert_eq!(builds, 2);
+        assert_eq!(p1, p2);
+        assert_eq!(slot_state().0, 0);
+        assert!(!slot_state().1);
+    }
+
+    #[test]
+    fn thread_local_slots_are_isolated() {
+        let _guard = scope();
+        let main_ptr = with_test(|_| {}, |ctx| ctx as usize);
+        let (other_depth, other_built, other_ptr) = std::thread::spawn(|| {
+            let before = slot_state();
+            let ptr = with_test(|_| {}, |ctx| ctx as usize);
+            (before.0, before.1, ptr)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(other_depth, 0);
+        assert!(!other_built);
+        assert_ne!(main_ptr, other_ptr);
+        assert_eq!(slot_state().0, 1);
+        assert!(slot_state().1);
+    }
 }
