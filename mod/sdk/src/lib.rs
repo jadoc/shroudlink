@@ -431,6 +431,17 @@ impl World<'_> {
         })
     }
 
+    /// Higher-performance alternative to [`World::component`] using a pre-resolved
+    /// (ideally cached) `type_hash` and a caller-supplied (typically reusable) `buf`.
+    /// Returns `None` if the component is missing or larger than `buf`.
+    pub fn component_into<'b>(&self, entity: u32, type_hash: u32, buf: &'b mut [u8]) -> Option<&'b [u8]> {
+        if !self.available() {
+            return None;
+        }
+        let size = unsafe { (self.api.read_component)(entity, type_hash, buf.as_mut_ptr(), buf.len()) };
+        (size != 0 && size <= buf.len()).then(|| &buf[..size])
+    }
+
     /// Overwrites an entity's component (the bytes must have its exact size). The server's
     /// state changes at once; whether clients see it depends on the component's replication.
     pub fn set_component(&self, entity: u32, type_name: &str, data: &[u8]) -> bool {
@@ -988,7 +999,7 @@ pub mod testing {
 
     /// A host that records what a mod sends and has an inventory-less game.
     pub struct MockHost {
-        api: HostApi,
+        pub(super) api: HostApi,
         sent: Box<Vec<(u64, Value)>>,
     }
 
@@ -1150,5 +1161,56 @@ mod tests {
         assert_eq!(guid_bytes("b2f8db72a69d43dbbaf1c69937ec0264"), None);
         assert_eq!(guid_bytes("zzf8db72-a69d-43db-baf1-c69937ec0264"), None);
         assert_eq!(guid_bytes("b2f8db72-a69d4-3db-baf1-c69937ec0264"), None);
+    }
+
+    const COMPONENT_PAYLOAD: [u8; 4] = [0x11, 0x22, 0x33, 0x44];
+
+    unsafe extern "C" fn stub_read_component(entity: u32, type_hash: u32, out: *mut u8, cap: usize) -> usize {
+        if entity == 42 && type_hash == 0xDEAD_BEEF {
+            std::ptr::copy_nonoverlapping(COMPONENT_PAYLOAD.as_ptr(), out, COMPONENT_PAYLOAD.len().min(cap));
+            COMPONENT_PAYLOAD.len()
+        } else {
+            0
+        }
+    }
+
+    #[test]
+    fn component_into_exact_fit() {
+        let mut mock = testing::MockHost::default();
+        mock.api.read_component = stub_read_component;
+        let host = mock.host();
+        let mut buf = [0u8; 4];
+        assert_eq!(host.world().component_into(42, 0xDEAD_BEEF, &mut buf), Some(&COMPONENT_PAYLOAD[..]));
+    }
+
+    #[test]
+    fn component_into_buffer_too_small() {
+        let mut mock = testing::MockHost::default();
+        mock.api.read_component = stub_read_component;
+        let host = mock.host();
+        let mut buf = [0u8; 3];
+        assert_eq!(host.world().component_into(42, 0xDEAD_BEEF, &mut buf), None);
+    }
+
+    #[test]
+    fn component_into_absent_component() {
+        let mut mock = testing::MockHost::default();
+        mock.api.read_component = stub_read_component;
+        let host = mock.host();
+        let mut buf = [0u8; 16];
+        assert_eq!(host.world().component_into(99, 0xDEAD_BEEF, &mut buf), None);
+        assert_eq!(host.world().component_into(42, 0x1234, &mut buf), None);
+    }
+
+    #[test]
+    fn component_into_outlives_temporary_world() {
+        let mut mock = testing::MockHost::default();
+        mock.api.read_component = stub_read_component;
+        let mut buf = [0u8; 8];
+        let slice = {
+            let host = mock.host();
+            host.world().component_into(42, 0xDEAD_BEEF, &mut buf)
+        };
+        assert_eq!(slice, Some(&COMPONENT_PAYLOAD[..]));
     }
 }
